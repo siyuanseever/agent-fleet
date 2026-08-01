@@ -837,10 +837,19 @@ def cmd_mark(cfg, args):
 
 # ---------------------------------------------------------------- 提醒
 
+def reminder_cfg(cfg) -> dict:
+    """本机可能整段没配 reminder —— 只跑会话侧、没接消息源的机器就是这样。
+    **没配不是错误**，是「不设免打扰、用默认间隔」。所有读 reminder 的地方
+    一律走这里，别再 cfg["reminder"] 直取（那样一走到就 KeyError 崩整条命令）。"""
+    return cfg.get("reminder") or {}
+
+
 def in_quiet_hours(cfg) -> bool:
-    q = cfg["reminder"]
+    q = reminder_cfg(cfg)
+    s, e = q.get("quiet_start"), q.get("quiet_end")
+    if not s or not e:
+        return False            # 没配免打扰时段 = 任何时候都能打扰
     cur = now().strftime("%H:%M")
-    s, e = q["quiet_start"], q["quiet_end"]
     return (s <= cur or cur < e) if s > e else (s <= cur < e)
 
 
@@ -856,7 +865,7 @@ def send_reminder(cfg, text: str, force: bool = False,
     if in_quiet_hours(cfg) and not force:
         return {"ok": False, "skipped": "quiet_hours"}
     last = state.get("last_reminder_at")
-    gap = cfg["reminder"]["min_interval_minutes"]
+    gap = reminder_cfg(cfg).get("min_interval_minutes", 45)
     if last and not force:
         try:
             if (now() - parse_ts(last)).total_seconds() < gap * 60:
@@ -904,7 +913,7 @@ def push_urgent(cfg, rec: dict, why: str) -> dict:
         body = f"{head}{text[:70]}"
     body += f"\n{rec.get('sender', '?')} · {where}"
 
-    ignore_quiet = cfg["reminder"].get("urgent_ignore_quiet", True)
+    ignore_quiet = reminder_cfg(cfg).get("urgent_ignore_quiet", True)
     res = send_reminder(cfg, body, force=ignore_quiet, touch_interval=False)
     if res.get("ok"):
         state = load_json(STATE, {})
@@ -975,7 +984,7 @@ def auto_remind(cfg) -> dict:
 
     发的是他自己的单聊，内容是「谁在哪个群点了你的名」，不替他回任何人。
     """
-    if not cfg["reminder"].get("auto_at_me", True):
+    if not reminder_cfg(cfg).get("auto_at_me", True):
         return {"skipped": "disabled"}
     state = load_json(STATE, {})
     already = state.get("reminded_at_me") or {}

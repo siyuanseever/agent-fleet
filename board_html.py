@@ -144,15 +144,20 @@ def roles_of(cfg: dict) -> dict:
 def member_state(m: dict, live: dict) -> dict:
     """把官方成员对上 tmux 那份会话真相，拿到「在跑/闲着」。
 
-    ⚠️ **这一段没有在真实团队上验证过**（写的时候本机还没开 Agent Teams）。
-    官方文档只说 config.json 里存了 session id 和 tmux pane id，没写字段名，
-    所以这里挨个试几个可能的键。对不上就返回空 —— 宁可显示「状态未知」，
-    也不要拿 lead 的状态冒充 teammate 的（那会让人以为它在干活，其实早停了）。
+    **按 pane 对，不按 sid 对。** 官方成员项里根本没有 session id 字段（实测过，
+    见 agentteams.members 的注释），而 live 是按 sid 索引的，pane 藏在值里 ——
+    所以要翻一遍值建反查表。live 最多几十条，每次重建比缓存省心。
+
+    对不上就返回空 —— 宁可显示「状态未知」，也不要拿别人的状态冒充。有一种
+    对不上是**正常且必然**的：teammate 刚起、还没跑完第一轮，它的 pane 要等
+    第一次 Stop hook 才写进状态文件。那几分钟显示「状态未知」是对的。
     """
-    for k in ("sessionId", "session_id", "sid"):
-        sid = (m.get(k) or "").strip()
-        if sid and sid in live:
-            return live[sid]
+    pane = (m.get("pane") or "").strip()
+    if not pane:
+        return {}
+    for rec in live.values():
+        if (rec.get("pane") or "").strip() == pane:
+            return rec
     return {}
 
 

@@ -6,7 +6,28 @@
 >
 > 这份是**总纲 + 在新机器上跑起来的步骤**。分层细节各有专文：
 > 消息采集看 [README.md](README.md)、手机遥控看 [DTCC.md](DTCC.md)、
-> 巡检流程看 [TRIAGE.md](TRIAGE.md)、hook 配置看 [settings.example.json](settings.example.json)。
+> **编队层看 [TEAMS.md](TEAMS.md)**、巡检流程看 [TRIAGE.md](TRIAGE.md)、
+> hook 配置看 [settings.example.json](settings.example.json)。
+
+---
+
+## 0.5 舰队有两层
+
+官方出了 Agent Teams 之后，这套东西管的东西变成两层了。**别把它们混成一层**：
+
+| | **舰队层** | **编队层** |
+|---|---|---|
+| 单位 | 一个独立 Claude 会话 | 一个会话内部的 teammate |
+| 真相在哪 | `~/.claude/tmux-claude-status.json` | `~/.claude/teams/{team}/config.json` |
+| 命有多长 | 长命，静默几天照样在册 | 跟 lead 会话同生共死 |
+| 谁能派活 | 钉钉 / 手机 / 定时 / 你 | 只有 lead |
+| 归谁管 | **本仓库**（fleet） | 官方，fleet **只读** |
+
+**官方是「每个 session 一个隐式团队」，没有任何 API 横跨多个会话。**
+所以「管数十个编队」= 数十个 lead 会话各带一个编队 —— 那一层只有 fleet 有，
+这就是官方做了 Agent Teams 之后 fleet 仍然不可替代的位置。
+
+怎么起编队、有哪些实测坑，全在 [TEAMS.md](TEAMS.md)。
 
 ---
 
@@ -93,6 +114,11 @@ dingtalk-watch （本仓库）  钉钉适配那半          ← 加「消息怎�
   别用会变的 `session:window` 名。
 - **规模慢慢加**：先 3~10 个跑稳，不是一上来 100 个。后台会话绝大多数只做只读活
   （L0：翻记录、看代码、跑测试、查资料），不产生待批；待批只从前台那几个会话出。
+- **teammate 一律不自报坐标**（编队层新增的一条，血的教训）。teammate 在自己会话里
+  跑 `tmux display-message -p '#{pane_id}'`，拿到的是 **Bash 工具那个 shell 的 pane**，
+  不是它自己的。坐标只认 `~/.claude/teams/*/config.json` 的 `tmuxPaneId`。
+  往错 pane 送事项是**静默失败** —— 空 shell 里 `desk_busy()` 恒判 idle，
+  文本当命令执行掉，退出码 0，队列不留痕。详见 [TEAMS.md](TEAMS.md) §3.4。
 
 ---
 

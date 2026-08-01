@@ -73,12 +73,26 @@ def team_names() -> list:
 
 
 def members(team: str) -> list:
-    """成员表。返回 [{name, agent_id, type, is_lead}]，lead 排在第一个。
+    """成员表。返回 [{name, agent_id, type, is_lead, pane, cwd}]，lead 排在第一个。
 
     官方 config.json 的 members 项里，agentType 这个字段：
       - lead 一定是 "team-lead"
       - teammate 是 lead 起它时点名的 agent 类型；没点名就**没有这个字段**
     所以不能用 `.get("agentType") == x` 反推角色，只能判 lead / 非 lead。
+
+    **`pane` 是这个模块最有价值的一个字段**，因为它是官方数据和 tmux 那份会话
+    真相之间**唯一**的连接点。实测（2026-08-01，claude 2.1.220）成员项的全部
+    字段是：agentId / name / agentType / model / color / joinedAt / tmuxPaneId /
+    cwd / backendType / isActive / prompt —— **成员级没有任何 session id 字段**，
+    所以只能按 pane 对，不能按 sid 对。
+
+    两个坑，都在这里处理掉，不让调用方踩：
+
+      1. **lead 的 tmuxPaneId 是字面量 `"leader"`**，不是 `%NN`。它是个占位符，
+         当 pane 用会永远对不上。这里归一成空串。
+      2. **顶层的 leadSessionId 是过期的**，别拿它兜底认 lead —— 这个 team 目录
+         跨会话复用，lead 换了会话它也不刷新（实测它还指着一个早就停了的会话，
+         连 lead 成员项里的 cwd 都是旧的）。认 lead 只认 agentType。
     """
     cfg = _load(os.path.join(teams_dir(), team, "config.json"), {})
     out = []
@@ -86,11 +100,15 @@ def members(team: str) -> list:
         if not isinstance(m, dict):
             continue
         t = (m.get("agentType") or "").strip()
+        pane = (m.get("tmuxPaneId") or "").strip()
         out.append({
             "name": (m.get("name") or "").strip() or "(未命名)",
             "agent_id": (m.get("agentId") or m.get("agent_id") or "").strip(),
             "type": t,
             "is_lead": t == LEAD_TYPE,
+            # 只认 %NN 形态；"leader" 这种占位符一律当没有
+            "pane": pane if pane.startswith("%") else "",
+            "cwd": (m.get("cwd") or "").strip(),
         })
     out.sort(key=lambda m: (not m["is_lead"], m["name"]))
     return out
@@ -146,13 +164,26 @@ def task_stats(ts: list) -> dict:
 
     blocked 单独算：官方的 pending 里混着「能领的」和「前置没完成、领不了的」，
     board 上把这两种混成一个数会让人以为没人干活，其实是在等。
+
+    ⚠️ **官方在任务完成时把文件从磁盘上删掉**（实测 2026-08-01 / 2.1.220：#1#2#3
+    一标完成，1.json/2.json/3.json 立刻消失，目录里只剩未完成的）。两个后果，
+    这里都得按它来，否则数字是错的：
+
+      1. `completed` 这个计数**结构性恒为 0** —— 已完成的根本不在 ts 里。别在
+         board 上给它留格子，那会是一个永远显示 0 的坑。
+      2. 判「还挡着没」**不能只看 status=="completed" 的条目**（那个集合恒空），
+         得反过来：blockedBy 里的 id **在磁盘上压根找不到 = 它已经完成并被删了**。
+         按旧写法，一条 blockedBy 指向已完成任务的条目会被**永远算成「挡住」**，
+         board 上就一直挂着一个不存在的阻塞。
     """
-    done_ids = {str(t.get("id")) for t in ts if t.get("status") == "completed"}
+    # 「还挡着」= 那条前置**还在磁盘上且没标完成**。两个条件都要：
+    # 找不到 → 完成后被删了；找得到但已完成 → 万一哪天官方改成保留文件，也对。
+    open_ids = {str(t.get("id")) for t in ts if t.get("status") != "completed"}
     st = {"pending": 0, "in_progress": 0, "completed": 0, "blocked": 0, "other": 0}
     for t in ts:
         s = t.get("status")
         if s == "pending":
-            waiting = [b for b in (t.get("blockedBy") or []) if str(b) not in done_ids]
+            waiting = [b for b in (t.get("blockedBy") or []) if str(b) in open_ids]
             st["blocked" if waiting else "pending"] += 1
         elif s in st:
             st[s] += 1
