@@ -30,6 +30,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fleet                                                    # noqa: E402
+import agentteams                                               # noqa: E402
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 OUT_DIR = os.path.join(BASE, "data", "board")
@@ -120,12 +121,131 @@ def state_pill(rec: dict, stale: int) -> str:
     return pill("闲着", "ok")
 
 
+# ---------------------------------------------------------------- 编队
+
+# 角色分三类，回答的是「谁是中枢、谁负责提醒、谁在干活」这一个问题。
+# 类别只影响**怎么显示**，不影响任何调度逻辑 —— 调度是官方 Agent Teams 的事。
+KINDS = {
+    "hub":   ("中枢", "run"),      # 你只跟它说话，由它派活收口
+    "alert": ("提醒", "warn"),     # 产出的是「要你看一眼」，不是代码
+    "work":  ("干活", "ok"),       # 真在改东西的
+}
+
+
+def roles_of(cfg: dict) -> dict:
+    """config.json 的 fleet.roles：成员名 → {kind, job}。
+
+    没配的成员不是错误，按 work 显示 —— 新起一个 teammate 不该因为忘了配表
+    就在 board 上消失。反过来配了但人没起，也不显示，board 只画真实存在的。
+    """
+    return ((cfg.get("fleet") or {}).get("roles") or {})
+
+
+def member_state(m: dict, live: dict) -> dict:
+    """把官方成员对上 tmux 那份会话真相，拿到「在跑/闲着」。
+
+    ⚠️ **这一段没有在真实团队上验证过**（写的时候本机还没开 Agent Teams）。
+    官方文档只说 config.json 里存了 session id 和 tmux pane id，没写字段名，
+    所以这里挨个试几个可能的键。对不上就返回空 —— 宁可显示「状态未知」，
+    也不要拿 lead 的状态冒充 teammate 的（那会让人以为它在干活，其实早停了）。
+    """
+    for k in ("sessionId", "session_id", "sid"):
+        sid = (m.get(k) or "").strip()
+        if sid and sid in live:
+            return live[sid]
+    return {}
+
+
+def render_fleet(cfg: dict, live: dict, stale: int) -> str:
+    """编队：谁是中枢、谁提醒、谁在干活、分别在干什么。
+
+    没有活动团队时**整块不渲染**，而不是画一个空表格 —— 空区块比没有区块更吵。
+    """
+    snap = agentteams.snapshot()
+    if not snap["active"]:
+        return ""
+
+    roles = roles_of(cfg)
+    out = []
+    for t in snap["teams"]:
+        cards = []
+        for m in t["members"]:
+            name = m["name"]
+            spec = roles.get(name) or {}
+            kind = "hub" if m["is_lead"] else (spec.get("kind") or "work")
+            label, tone = KINDS.get(kind, KINDS["work"])
+            rec = member_state(m, live)
+
+            if rec:
+                dot = "busy" if rec.get("state") == "busy" else "idle"
+                st = "在跑" if dot == "busy" else f"闲 {fleet.fmt_age(rec['age'])}"
+            else:
+                dot, st = "unknown", "状态未知"
+
+            # lead 没配也要有句人话。"team-lead" 是官方的类型名，不是职责描述。
+            default_job = ("总控：你只跟它说话，由它派活、收口、把结果压缩回来"
+                           if m["is_lead"] else m["type"])
+            job = esc(spec.get("job") or default_job or "")
+            doing = esc(fleet.strip_md(m["doing"])) if m["doing"] else ""
+            box = (f'<span class="badge warn">信箱 {m["inbox"]}</span>'
+                   if m["inbox"] else "")
+
+            cards.append(
+                f'<div class="agent {kind}">'
+                f'<div class="agent-h">'
+                f'<span class="dot {dot}"></span>'
+                f'<b>{esc(name)}</b>'
+                f'<span class="badge {tone}">{label}</span>'
+                f'<span class="agent-st">{esc(st)}</span></div>'
+                f'<div class="agent-job">{job or "（没配职责）"}</div>'
+                + (f'<div class="agent-doing">在做：{doing}</div>'
+                   if doing else '<div class="agent-doing muted-txt">当前没有认领的任务</div>')
+                + box + '</div>')
+
+        s = t["stats"]
+        # 「挡住」单独出来：它和「待领」都是 pending，混在一起会让人以为没人干活，
+        # 其实是在等前置任务。
+        cnt = (f'{len(t["members"])} 个成员 · 在做 {s["in_progress"]}'
+               f' · 待领 {s["pending"]}'
+               + (f' · 挡住 {s["blocked"]}' if s["blocked"] else "")
+               + f' · 完成 {s["completed"]}')
+        out.append(card(f'编队 · {esc(t["team"])}',
+                        f'<div class="agents">{"".join(cards)}</div>', cnt))
+
+        # 任务表只列没完成的：完成的翻历史就行，占着 board 只会把在做的挤下去
+        rows = []
+        for task in t["tasks"]:
+            if task.get("status") == "completed":
+                continue
+            owner = agentteams.task_owner(task)
+            blocked = [b for b in (task.get("blockedBy") or [])
+                       if str(b) not in {str(x.get("id")) for x in t["tasks"]
+                                         if x.get("status") == "completed"}]
+            state = ("挡住" if blocked and task.get("status") == "pending"
+                     else agentteams.TASK_STATES.get(task.get("status"), task.get("status")))
+            tone = {"在做": "run", "挡住": "bad", "待领": "warn"}.get(state, "")
+            rows.append([
+                pill(state, tone),
+                esc(owner) or '<span class="muted-txt">未认领</span>',
+                esc(task.get("subject", "")),
+                esc("等 " + "、".join(map(str, blocked))) if blocked else "",
+            ])
+        if rows:
+            out.append(card("共享任务表", table(["", "归谁", "什么", "卡在哪"], rows),
+                            f"{len(rows)} 条未完成"))
+    return "\n".join(out)
+
+
 # ---------------------------------------------------------------- 主渲染
 
 def render(stale: int = 900, threshold: int = 8, min_vol: int = 12,
            flow_n: int = 30) -> str:
     live = fleet.sessions()
     hits, unrouted, undeliv, cfg = fleet.inbox_stats()
+    # 有没有钉钉这个消息源。判据是**配置**而不是数据量：靠「队列是不是空的」判断
+    # 会在钉钉正常但今天恰好没消息时把整半边藏掉，那才叫见了鬼。
+    has_im = bool(cfg.get("route") or cfg.get("groups_always_watch")
+                  or cfg.get("priority_senders"))
     route = cfg.get("route") or {}
     low_pri = set(cfg.get("low_priority_conversations") or [])
     tasks = fleet.tasks_load()
@@ -155,6 +275,18 @@ def render(stale: int = 900, threshold: int = 8, min_vol: int = 12,
         parts.append(f'<header class="verdict ok"><span class="big">无事</span>'
                      f'<time>{esc(now)}</time></header>')
 
+    # ①.5 编队 —— 排在最前面。没有钉钉的时候这就是这块屏幕的主角；
+    # 有钉钉的时候它也该在前面：先知道「谁在」，再看「有什么事」。
+    topo = render_fleet(cfg, live, stale)
+    if topo:
+        parts.append(topo)
+    elif not has_im:
+        # 两半都没有 = 这台机器上什么都没接。给一句能照着做的话，别留白。
+        parts.append(card("编队", empty(
+            "没有活动的 Agent Team，也没有配消息源。"
+            "开编队：把 CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 写进 "
+            "~/.claude/settings.json 的 env，再让主会话起几个 teammate。"), "", ""))
+
     # ② @你 —— 完整正文 + 图片内嵌
     if ats:
         blocks = []
@@ -174,7 +306,7 @@ def render(stale: int = 900, threshold: int = 8, min_vol: int = 12,
                 f'<time>{esc(r.get("time", ""))}</time></div>'
                 f'<div class="body">{esc(body) or "（无文字）"}</div>{imgs}</article>')
         parts.append(card("@你", "".join(blocks), f"{len(ats)} 条未处理", "warn"))
-    else:
+    elif has_im:
         parts.append(card("@你", empty("没有未处理的 @我 消息"), "0", "ok"))
 
     # ③ 路由表
@@ -188,9 +320,10 @@ def render(stale: int = 900, threshold: int = 8, min_vol: int = 12,
         rows.append([esc(key), esc(v["n"]),
                      esc(v["open"]) if v["open"] else '<span class="muted-txt">—</span>',
                      who, state_pill(rec, stale)])
-    parts.append(card("路由", table(["规则（群名/发送人）", "命中", "未处理", "接管会话", "状态"],
-                                    rows) or empty("route 表是空的"),
-                      f"{len(route)} 条规则"))
+    if has_im:
+        parts.append(card("路由", table(["规则（群名/发送人）", "命中", "未处理", "接管会话", "状态"],
+                                        rows) or empty("route 表是空的"),
+                          f"{len(route)} 条规则"))
 
     # ④ 待接管 —— **只列还有未处理的**。
     # 判据是「这一行能不能让人现在做点什么」：未处理为 0 就什么也做不了，
@@ -229,9 +362,10 @@ def render(stale: int = 900, threshold: int = 8, min_vol: int = 12,
         rows.append([esc(fleet.disp_of(rec, short=True)) if rec else f"（sid {esc(sid[:8])}…）",
                      f"{esc(n)} 条", state_pill(rec, stale),
                      pill(how, "bad" if "wake" in how or "查不到" in how else "")])
-    parts.append(card("队列（归它但还没投递）",
-                      table(["会话", "条数", "状态", "怎么办"], rows)
-                      or empty("没有待投递的"), f"{sum(undeliv.values())} 条"))
+    if has_im:
+        parts.append(card("队列（归它但还没投递）",
+                          table(["会话", "条数", "状态", "怎么办"], rows)
+                          or empty("没有待投递的"), f"{sum(undeliv.values())} 条"))
 
     # ⑥ 台账 / 卡住
     rows = []
@@ -251,9 +385,10 @@ def render(stale: int = 900, threshold: int = 8, min_vol: int = 12,
             age = "?"
         rows.append([pill("待回", ""), esc(t.get("target", "")),
                      esc(t.get("text", "")), esc(f"{t['id']} · {age}")])
-    parts.append(card("台账 / 卡住", table(["", "谁", "什么", "备注"], rows)
-                      or empty("台账空，也没有会话卡住"),
-                      f"未派 {len(pend)} · 待回 {len(disp)} · 卡住 {len(stuck)}"))
+    if rows or has_im:
+        parts.append(card("台账 / 卡住", table(["", "谁", "什么", "备注"], rows)
+                          or empty("台账空，也没有会话卡住"),
+                          f"未派 {len(pend)} · 待回 {len(disp)} · 卡住 {len(stuck)}"))
 
     # ⑦ 心跳 —— 最后一句完整显示（终端版为了对齐只能取第一句）
     rows = []
@@ -265,7 +400,7 @@ def render(stale: int = 900, threshold: int = 8, min_vol: int = 12,
         age = (fleet.fmt_age(r["age"]) if r.get("known") in ("live", "transcript")
                else "—")
         rows.append([esc(fleet.disp_of(r)), state_pill(r, stale), esc(age),
-                     f'<span class="note">{esc(note)}</span>'])
+                     f'<span class="note" title="{esc(note)}">{esc(note)}</span>'])
     parts.append(card("心跳", table(["会话", "状态", "多久没动", "最后一句"], rows,
                                     "heartbeat") or empty("没有会话"),
                       f"{len(live)} 个 · {len(awake)} 个活跃"))
@@ -282,13 +417,13 @@ def render(stale: int = 900, threshold: int = 8, min_vol: int = 12,
     return "\n".join(parts), now
 
 
-SHELL_VER = "shell-v2"
+SHELL_VER = "shell-v3"
 
 SHELL = """<!doctype html>
 <html lang="zh"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>dtwatch board</title>
+<title>fleet board</title>
 <!-- """ + SHELL_VER + """ -->
 <style>
 :root {
@@ -333,6 +468,41 @@ body {
 }
 .count.warn { color:var(--warn); border-color:var(--warn); }
 .scroll { overflow-x:auto; }          /* 窄窗口时表格自己滚，页面不横向滚 */
+
+/* ---- 编队 ---------------------------------------------------------------
+   自适应网格而不是固定列数：窄窗口一列、宽窗口铺开，不用写断点。
+   minmax 的下限 240px 是「一个中文角色名 + 徽章 + 状态」不折行的宽度。   */
+.agents {
+  display:grid; gap:10px;
+  grid-template-columns:repeat(auto-fill,minmax(240px,1fr));
+}
+.agent {
+  border:1px solid var(--line); border-radius:9px; padding:10px 12px;
+  background:var(--bg);
+  /* 左边一条色带表示类别，比整块染色安静得多 —— 一屏十个卡片全是底色会很吵 */
+  border-left:3px solid var(--line);
+}
+.agent.hub   { border-left-color:var(--run); }
+.agent.alert { border-left-color:var(--warn); }
+.agent.work  { border-left-color:var(--ok); }
+.agent-h { display:flex; align-items:center; gap:7px; margin-bottom:5px; }
+.agent-h b { font-size:14px; }
+.agent-st { margin-left:auto; color:var(--dim); font-size:12px; white-space:nowrap; }
+.agent-job { color:var(--dim); font-size:12px; line-height:1.45; }
+.agent-doing { margin-top:6px; font-size:13px; }
+.dot { width:8px; height:8px; border-radius:50%; flex:none; background:var(--dim); }
+.dot.busy { background:var(--run); }
+.dot.idle { background:var(--ok); }
+/* 状态未知给空心圈：实心灰会被当成「灰掉了/已停」，而我们其实是不知道 */
+.dot.unknown { background:transparent; border:1.5px solid var(--dim); }
+.badge {
+  font-size:11px; padding:1px 7px; border-radius:20px;
+  border:1px solid var(--line); color:var(--dim); white-space:nowrap;
+}
+.badge.run  { color:var(--run);  border-color:var(--run);  background:var(--run-bg); }
+.badge.warn { color:var(--warn); border-color:var(--warn); background:var(--warn-bg); }
+.badge.ok   { color:var(--ok);   border-color:var(--ok);   background:var(--ok-bg); }
+.agent .badge.warn { display:inline-block; margin-top:6px; }
 table { width:100%; border-collapse:collapse; font-size:13px; }
 th {
   text-align:left; font-weight:500; color:var(--dim); padding:6px 10px 6px 0;
@@ -346,6 +516,13 @@ table.flow td:nth-child(1) { color:var(--dim); font-variant-numeric:tabular-nums
   white-space:nowrap; }
 table.flow td:nth-child(3) { white-space:nowrap; }
 .note, .muted-txt { color:var(--dim); }
+/* 「最后一句」最多两行。beat() 会取到 400 字（故意的：标记可能落在很后面），
+   整段铺在表格里就是一堵墙 —— 这是把数据留全、只收显示，鼠标悬停看全文。
+   不在 beat 那侧截短，因为那会真的丢掉标记。 */
+.note {
+  display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
+  overflow:hidden; max-width:70ch;
+}
 .pill {
   display:inline-block; padding:1px 8px; border-radius:20px; font-size:12px;
   border:1px solid var(--line); color:var(--dim); white-space:nowrap;

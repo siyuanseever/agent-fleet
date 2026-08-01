@@ -24,6 +24,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import fleet                                            # noqa: E402
+import agentteams                                       # noqa: E402
 
 # 卡住的判定：静默超过这个秒数、且名下还有没投出去的活。
 # 不硬编码在 picker 侧 —— 写入端语义变了，这里改一个数就对齐。
@@ -136,6 +137,51 @@ def stuck_sessions(live: dict, backlog: dict) -> list:
     return out
 
 
+# ---------------------------------------------------------------- 编队
+
+def team_open_tasks() -> list:
+    """共享任务表里没做完的，[(team, task, state)]。
+
+    **为什么这些该进 picker**：分屏模式下 teammate 自己就是 tmux pane，picker 本来
+    就列得出来；列不出来的是**任务表** —— 谁没认领、谁被前置挡住。那才是这里的价值。
+    列会话已经有人干了，不重复。
+    """
+    snap = agentteams.snapshot()
+    if not snap["active"]:
+        return []
+    out = []
+    for t in snap["teams"]:
+        done = {str(x.get("id")) for x in t["tasks"] if x.get("status") == "completed"}
+        for task in t["tasks"]:
+            if task.get("status") == "completed":
+                continue
+            blocked = [b for b in (task.get("blockedBy") or []) if str(b) not in done]
+            state = ("挡住" if blocked and task.get("status") == "pending"
+                     else agentteams.TASK_STATES.get(task.get("status"), "?"))
+            out.append((t["team"], task, state))
+    # 未认领排最前：那是唯一「没有任何人在管」的一类，其余都有主
+    rank = {"待领": 0, "挡住": 1, "在做": 2}
+    out.sort(key=lambda x: (rank.get(x[2], 3), str(x[1].get("id"))))
+    return out
+
+
+def team_inbox_backlog() -> list:
+    """信箱里积着没读的 [(team, name, n)]。lead 不算 —— 它的信箱本来就一直在进消息。"""
+    snap = agentteams.snapshot()
+    if not snap["active"]:
+        return []
+    return [(t["team"], m["name"], m["inbox"])
+            for t in snap["teams"] for m in t["members"]
+            if m["inbox"] and not m["is_lead"]]
+
+
+def find_task(tid: str):
+    for team, task, state in team_open_tasks():
+        if str(task.get("id")) == tid:
+            return team, task, state
+    return None, None, None
+
+
 # ---------------------------------------------------------------- list
 
 def cmd_list() -> int:
@@ -146,8 +192,10 @@ def cmd_list() -> int:
     queues = [(sid, n) for sid, n in backlog.items()
               if not any(sid == s for s, *_ in stuck)]
     queues.sort(key=lambda x: -x[1])
+    tasks = team_open_tasks()
+    boxes = team_inbox_backlog()
 
-    total = len(atme) + len(stuck) + len(queues)
+    total = len(atme) + len(stuck) + len(queues) + len(tasks) + len(boxes)
     if not total:
         return 0                       # 没事就整个区都不出现
 
@@ -175,6 +223,25 @@ def cmd_list() -> int:
         lines.append(row(
             f"  {DIM}[Q]{OFF} {col(who, 22)}  {DIM}{n} 条待投递{OFF}",
             f"queue:{sid}"))
+
+    # 编队的任务。**最多 8 条**，多的收成一行 —— picker 是个跳转列表，
+    # 被一屏任务顶掉会话列表就本末倒置了。截断了必须说，不然看着像「就这些」。
+    TASK_CAP = 8
+    for team, task, state in tasks[:TASK_CAP]:
+        owner = agentteams.task_owner(task) or "未认领"
+        tone = {"待领": YEL, "挡住": RED}.get(state, DIM)
+        lines.append(row(
+            f"  {tone}[T]{OFF} {col(state, 6)} {col(owner, 12)}  "
+            f"{clip(task.get('subject', ''), 40)}",
+            f"task:{task.get('id')}"))
+    if len(tasks) > TASK_CAP:
+        lines.append(row(f"  {DIM}[T] …另有 {len(tasks) - TASK_CAP} 条未完成任务{OFF}",
+                         "task:more"))
+
+    for team, name, n in boxes:
+        lines.append(row(
+            f"  {DIM}[✉]{OFF} {col(name, 12)}  {DIM}信箱 {n} 条没读{OFF}",
+            f"inbox:{name}"))
 
     print("\n".join(lines))
     return 0
@@ -229,6 +296,45 @@ def cmd_preview(item_id: str) -> int:
         else:
             print(f"\n{YEL}pane 已经不在了{OFF}")
         print(f"\n{DIM}回车 = 叫醒它去消费队列{OFF}")
+        return 0
+
+    if kind == "task":
+        if key == "more":
+            print("共享任务表里未完成的全部条目：\n")
+            for _, t, st in team_open_tasks():
+                print(f"  [{st}] {agentteams.task_owner(t) or '未认领':10} "
+                      f"{t.get('subject', '')}")
+            return 0
+        team, task, state = find_task(key)
+        if not task:
+            print("（这条任务已经完成或不在了）")
+            return 0
+        done = {str(x.get("id")) for x in agentteams.tasks(team)
+                if x.get("status") == "completed"}
+        blocked = [b for b in (task.get("blockedBy") or []) if str(b) not in done]
+        print(f"#{task.get('id')}  [{state}]  "
+              f"{agentteams.task_owner(task) or '未认领'}   {DIM}{team}{OFF}")
+        print(f"{DIM}{'─' * 46}{OFF}")
+        print(task.get("subject", ""))
+        if task.get("description") and task["description"] != task.get("subject"):
+            print(f"\n{task['description']}")
+        if task.get("activeForm"):
+            print(f"\n{DIM}进行时：{task['activeForm']}{OFF}")
+        if blocked:
+            print(f"\n{RED}被挡住{OFF}：在等 #{'、#'.join(map(str, blocked))} 完成")
+        if task.get("blocks"):
+            print(f"{DIM}它完成后会解开：#{'、#'.join(map(str, task['blocks']))}{OFF}")
+        print(f"\n{DIM}回车 = 打印一句可以直接说给 lead 的话（不自动发）{OFF}")
+        return 0
+
+    if kind == "inbox":
+        print(f"{key} 的信箱里还有没读的消息。")
+        print(f"{DIM}{'─' * 46}{OFF}")
+        print("信箱是官方 Agent Teams 的 agent 间通信通道，")
+        print(f"文件在 ~/.claude/teams/<team>/inboxes/{key}.json。")
+        print("\n堆着通常意味着这个 teammate 已经停了、没人去收 —— ")
+        print("找 lead 让它给这个 teammate 发条消息叫醒，或者重新起一个。")
+        print(f"\n{DIM}回车 = 打印排查用的命令（不自动发）{OFF}")
         return 0
 
     print(f"（不认识的条目：{item_id}）")
@@ -296,6 +402,45 @@ def cmd_action(item_id: str) -> int:
     if kind in ("stuck", "queue"):
         return wake(key, "【picker】你名下还有没消费的钉钉队列，"
                          "跑一下 dtwatch.py for-session 看看。")
+
+    # 编队这两类**一律不代发**。teammate 之间的调度是 lead 的职责，
+    # 从 picker 直接 send-keys 进去等于绕过 lead 派活 —— 那就有两个调度者了，
+    # 谁派的、派没派过，两边都说不清。这里只给一句现成的话，你自己贴给 lead。
+    if kind == "task":
+        if key == "more":
+            print("说给 lead：\n\n  把共享任务表里未认领的都过一遍，"
+                  "该派的派出去，派不了的说明卡在哪。")
+        else:
+            _, task, state = find_task(key)
+            if not task:
+                print("（这条任务已经完成或不在了）")
+                return 0
+            if state == "挡住":
+                print(f"说给 lead：\n\n  #{task.get('id')}"
+                      f"（{task.get('subject', '')}）还在等前置，"
+                      f"看看能不能拆开或者换个顺序。")
+            elif state == "待领":
+                print(f"说给 lead：\n\n  把 #{task.get('id')}"
+                      f"（{task.get('subject', '')}）派给一个 teammate。")
+            else:
+                owner = agentteams.task_owner(task) or "那个 teammate"
+                print(f"说给 lead：\n\n  问一下 {owner}，#{task.get('id')}"
+                      f"（{task.get('subject', '')}）现在到哪一步了。")
+        try:
+            input("\n回车关闭…")
+        except EOFError:
+            pass
+        return 0
+
+    if kind == "inbox":
+        print(f"说给 lead：\n\n  {key} 的信箱堆了没读的，"
+              f"它可能已经停了。给它发条消息看看还在不在，不在就重新起一个。\n")
+        print(f"{DIM}想自己看：cat ~/.claude/teams/*/inboxes/{key}.json{OFF}")
+        try:
+            input("\n回车关闭…")
+        except EOFError:
+            pass
+        return 0
 
     print(f"（不认识的条目：{item_id}）")
     return 1

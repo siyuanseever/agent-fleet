@@ -10,6 +10,8 @@
 #   ./run.sh stop
 #   ./run.sh status
 #   ./run.sh tail               # 跟一下采集日志
+#   ./run.sh board-install [间隔]   # 只装 board（不碰钉钉那三个，没 dws 也能用）
+#   ./run.sh board-uninstall
 
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -35,6 +37,11 @@ LABEL_PREFIX="${DTWATCH_LABEL_PREFIX:-local.dtwatch}"
 LABEL_AT="$LABEL_PREFIX.at"
 LABEL_POLL="$LABEL_PREFIX.poll"
 LABEL_PUSH="$LABEL_PREFIX.push"
+
+# board 单独一个前缀，故意不挂在 dtwatch 下面：它**不依赖钉钉也不依赖 dws**，
+# 只读 ~/.claude/tmux-claude-status.json，所以在没有钉钉的机器上也该能单独跑。
+# 分开还有一个好处：`./run.sh uninstall` 扫的是 dtwatch.* 三个 label，不会顺手把 board 卸掉。
+LABEL_BOARD="${FLEET_LABEL_PREFIX:-local.fleet}.board"
 
 alive() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
 
@@ -108,6 +115,32 @@ case "${1:-}" in
   poll-loop) poll_loop "${2:-300}" ;;
   push-loop) push_loop "${2:-8}" ;;
 
+  # board_html.py --loop 自己就是常驻循环，崩了交给 launchd 的 KeepAlive 拉，
+  # 这里不再套一层重试 —— 两层重试只会让「到底谁在重启它」说不清。
+  board-loop) exec "$PY" "$BASE/board_html.py" --loop "${2:-10}" ;;
+
+  board-install)
+    interval="${2:-10}"
+    mkdir -p "$LA_DIR"
+    pb=$(write_plist "$LABEL_BOARD" board-loop "$interval")
+    launchctl bootout "gui/$UID/$LABEL_BOARD" 2>/dev/null
+    if launchctl bootstrap "gui/$UID" "$pb" 2>/dev/null; then
+      echo "已装 ${LABEL_BOARD}（每 ${interval}s 重渲染一次）"
+    elif launchctl load -w "$pb" 2>/dev/null; then
+      echo "已装 ${LABEL_BOARD}（load 兼容路径）"
+    else
+      echo "装 $LABEL_BOARD 失败，手动看: launchctl bootstrap gui/$UID $pb"; exit 1
+    fi
+    echo "页面：$DATA/board/index.html（浏览器开一个标签页常驻，它自己每 30s 重载）"
+    ;;
+
+  board-uninstall)
+    launchctl bootout "gui/$UID/$LABEL_BOARD" 2>/dev/null || \
+      launchctl unload -w "$LA_DIR/$LABEL_BOARD.plist" 2>/dev/null
+    rm -f "$LA_DIR/$LABEL_BOARD.plist"
+    echo "已卸 $LABEL_BOARD"
+    ;;
+
   start)
     interval="${2:-300}"
     if [ ! -f "$DATA/state.json" ]; then
@@ -165,7 +198,7 @@ case "${1:-}" in
       if launchctl bootstrap "gui/$UID" "$plist" 2>/dev/null; then
         echo "已装 $label"
       elif launchctl load -w "$plist" 2>/dev/null; then
-        echo "已装 $label（load 兼容路径）"
+        echo "已装 ${label}（load 兼容路径）"
       else
         echo "装 $label 失败，手动看: launchctl bootstrap gui/$UID $plist"
       fi
@@ -196,10 +229,16 @@ case "${1:-}" in
     alive "$PID_POLL" && echo "poll-loop  运行中 pid $(cat "$PID_POLL")" || echo "poll-loop  无手工进程"
     alive "$PID_PUSH" && echo "push-loop  运行中 pid $(cat "$PID_PUSH")" || echo "push-loop  无手工进程"
     pgrep -fl "dws event consume user_im_message_receive_at" 2>/dev/null | head -3
+    launchd_loaded "$LABEL_BOARD" && echo "board      $LABEL_BOARD 已加载" \
+                                  || echo "board      未加载"
+    # 看 data.js 不看 index.html：外壳只在第一次写，每轮真正重渲染的是 data.js，
+    # 盯错文件的话这行会永远显示第一次启动的时间，看起来像卡死了。
+    [ -f "$DATA/board/data.js" ] && \
+      echo "board      数据 $(date -r "$DATA/board/data.js" '+%F %T') 刷新过"
     "$PY" "$BASE/dtwatch.py" status
     ;;
 
   tail) tail -f "$LOG_POLL" ;;
 
-  *) sed -n '2,12p' "$0"; exit 1 ;;
+  *) sed -n '2,14p' "$0"; exit 1 ;;
 esac
