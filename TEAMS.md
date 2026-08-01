@@ -105,7 +105,7 @@ Agent Teams 还是 research preview，字段和行为都可能变 —— 所以�
 
 | 官方的 | fleet 里对应的 | 怎么处 |
 |---|---|---|
-| **共享任务表** `TaskCreate/List/Update/Get`，带 `owner` + `blocks/blockedBy` 依赖图 | `fleet.py` 的 `cmd_task` 台账 | **收敛掉**。官方版有依赖图，自建那版没有 |
+| **共享任务表** `TaskCreate/List/Update/Get`，带 `owner` + `blocks/blockedBy` 依赖图 | `fleet.py` 的 `cmd_task` 台账 | **两个都留**，各管各的。理由见 §2.1 —— 这条一开始写的是「收敛掉」，是错的 |
 | **teammate 生成 + tmux 分屏** | 无（手工开会话） | 直接用 |
 | **`SendMessage`** 点对点信箱 | `fleet.py:106 tmux_send` + Stop hook 投递 | 编队内用官方的：它有信箱，对方忙不丢消息；`send-keys` 会打断正在输出的会话 |
 | **`TeammateIdle` / `TaskCompleted` hook** | `data/events.ndjson` 靠 Stop hook 写 | 白拿两个新事件源，接进同一条 ndjson |
@@ -113,6 +113,31 @@ Agent Teams 还是 research preview，字段和行为都可能变 —— 所以�
 
 官方**不给**、只能 fleet 自己扛的：跨会话跨项目、唤醒完全 idle 的独立会话、
 外部触发（钉钉/手机）、持久心跳与事件日志、舰队级视图。
+
+### 2.1 为什么两套任务表都要留（一条被推翻的结论）
+
+这份文档最初写的是「`fleet.py` 的台账收敛到官方任务表，官方版有依赖图」。
+**这条是错的**，留在这里当记录，免得以后有人再走一遍。
+
+看着像同一样东西，实际做的是两件事：
+
+| | `fleet.py task` | 官方任务表 |
+|---|---|---|
+| 派给谁 | `target` = 全机器上的**某个项目/会话** | `owner` = **本会话内**的某个 teammate |
+| 能不能叫醒 | `dispatch --wake` → `tmux_send` **敲醒另一个 window 里 idle 的会话** | 没有对应物 |
+| 完成之后 | append-only ndjson，**留痕** | **文件从磁盘删掉**（§3.5），不留痕 |
+| 活多久 | 持久，跨会话跨重启 | 跟 lead 会话同生共死 |
+
+收敛过去会丢掉三样 fleet 赖以存在的东西：**跨项目派活、唤醒 idle 会话、历史**。
+换来的只有一个依赖图 —— 那还不如直接给 fleet 的台账加 `blocks`/`blockedBy`，
+代价小得多，而且不用把持久数据搬进一个「完成即删」的存储里。
+
+**正确的分工**：编队内部的活用官方任务表（teammate 能自己认领、有依赖图）；
+跨项目、要唤醒、要留痕的活用 fleet 台账。两边都不去读写对方 ——
+board 和 picker 各自渲染，谁也不假装自己是另一个的镜像。
+
+唯一该消除的重复是**显示层**：一条 `in_progress` 的官方任务已经出现在它执行者那行了，
+provider 就别再单独吐一行（见 PICKER-FLEET-PLAN §6）。
 
 ---
 
