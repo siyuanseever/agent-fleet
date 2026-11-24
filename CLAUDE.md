@@ -7,6 +7,18 @@
 
 钉钉消息哨兵 + 手机遥控本机 Claude 会话。零外部依赖，纯 Python 3。
 
+## 看钉钉对话先读本地，别各自去拉
+
+采集器（launchd 每 5 分钟 + @ 实时流）已经把消息存在本地：别人发的在 `data/inbox.ndjson`，
+他自己发的在 `data/sent.ndjson`（2026-11-13 起）。要看「某人 / 某群最近说了什么、同事在回哪句」：
+
+```bash
+python3 ~/Zymix/agent-fleet/dtwatch.py thread <人名|群名|cid> [--since "YYYY-MM-DD HH:MM:SS"] [--limit 30]
+```
+
+本地没有（比如 11-13 之前他自己发的、自聊窗口、还没采到的最近几分钟）才用 `dws chat message list`。
+每个会话各自轮询是第二个、第三个打同一个 token 的轮询器 —— 11-13 一天各会话自己拉了 117 次。
+
 **这个仓库的远端是公开仓库。** 不许把公司名、真实人名、真实群名、账号写进任何被跟踪的文件，
 测试 fixture 也算（`56a4e8a` 就是补这个）。本机私有的那份在 `_local-*` 里，已 gitignore。
 

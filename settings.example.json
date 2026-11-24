@@ -6,7 +6,6 @@
     "这个文件里不含任何真实路径、id 或凭据，可以直接进版本库。",
     "以 _ 开头的键只是注释，Claude Code 会忽略；抄进 settings.json 时可以整段删掉。"
   ],
-
   "_hook_notes": {
     "Stop": [
       "会话每轮活干完时调用。它干三件事：报心跳（fleet.beat）、把这一轮说了什么播报到手机、",
@@ -17,9 +16,11 @@
     ],
     "Notification": [
       "要授权、或空等输入超过 60 秒时捅一下手机。短命令，给 30 秒够了。"
+    ],
+    "PreToolUse": [
+      "遥控窗口开着时拒掉 AskUserQuestion 选择框，让会话改用 dtcc.py ask 把问题发到手机；窗口关着放行。"
     ]
   },
-
   "hooks": {
     "Stop": [
       {
@@ -41,6 +42,18 @@
             "type": "command",
             "command": "python3 <REPO>/dtcc.py hook-notify",
             "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 <REPO>/dtcc.py hook-ask",
+            "timeout": 15
           }
         ]
       }
