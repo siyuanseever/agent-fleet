@@ -37,6 +37,7 @@ REGISTRY = os.path.join(DATA, "registry.json")
 STATE = os.path.join(DATA, "state.json")
 INBOX = os.path.join(DATA, "inbox.ndjson")
 TRIAGE = os.path.join(DATA, "triage.json")
+SENT = os.path.join(DATA, "sent.ndjson")          # 他自己发出去的（2026-11-13 起），跟 inbox 拼成完整对话
 INJECTED = os.path.join(DATA, "injected.json")   # 已投递给某个会话的条目，防重复注入
 AT_EVENTS = os.path.join(DATA, "at_events.ndjson")
 RUNLOG = os.path.join(DATA, "run.log")
@@ -444,7 +445,7 @@ def router_hit(rec: dict) -> str:
 
 
 # 收尾话：私聊兜底上线当天一次涌进 15 条存量，全是对方在他回复之后说的「好的」「收到」「1」。
-ACK_ONLY = re.compile(r"^(好的?|好啊|好嘞|嗯+|哦+|ok|okay|收到|谢谢|感谢|多谢|thanks?|thx|对|是的?|行|可以|1|👌|🉑|👍|🙏|hello|hi)$", re.I)
+ACK_ONLY = re.compile(r"^(好的?|(ok)+|非常感谢|好啊|好嘞|嗯+|哦+|ok|okay|收到?|谢谢|感谢|多谢|thanks?|thx|对|是的?|行|可以|1|👌|🉑|👍|🙏|hello|hi)$", re.I)
 
 
 def is_ack_only(text: str) -> bool:
@@ -1693,6 +1694,7 @@ def cmd_poll(cfg, args):
 
     self_last = state.setdefault("self_last", {})
     new_records, per_conv, scanned = [], {}, 0
+    sent_records = []
     idx = 0
     while idx < len(candidates):
         cid = candidates[idx]
@@ -1714,6 +1716,10 @@ def cmd_poll(cfg, args):
                 prev = self_last.get(cid, "")
                 if m.get("createTime", "") > prev:
                     self_last[cid] = m["createTime"]
+                # 另存一份进 sent.ndjson：各会话要看「同事在回什么」时读本地，不再各自去拉钉钉。
+                # 自聊窗口不存：那里全是手机指令和 【CC】 播报，dtcc 自己有记录。
+                if conv_name != cfg["self"]["name"]:
+                    sent_records.append(sent_record(m, cid, conv_name, single, ts(started)))
                 continue
             rec = {
                 "id": mid,
@@ -1773,6 +1779,13 @@ def cmd_poll(cfg, args):
         with open(INBOX, "a", encoding="utf-8") as f:
             for r in new_records:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    if sent_records:
+        try:                                        # 存不进去也不能挡采集
+            with open(SENT, "a", encoding="utf-8") as f:
+                for r in sorted(sent_records, key=lambda r: r["time"]):
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        except OSError as e:
+            logline(f"[poll] 写 sent.ndjson 失败（不挡采集）{e}")
 
     state["cursors"] = cursors
     state["self_last"] = self_last
@@ -1952,6 +1965,91 @@ def group_runs(recs, gap_minutes):
                 continue
         blocks.append([r])
     return blocks
+
+
+def sent_record(m: dict, cid: str, conv: str, single: bool, collected_at: str) -> dict:
+    """他自己发出的一条，存成跟 inbox 同形的一行（多一个 `self: true`）。**纯函数。**"""
+    return {"id": m.get("openMessageId"), "cid": cid, "conv": conv, "single": single,
+            "sender": m.get("sender", ""), "self": True,
+            "time": m.get("createTime", ""), "text": (m.get("content") or "").strip(),
+            "collected_at": collected_at}
+
+
+def resolve_conv(query: str, convs: dict) -> list:
+    """按人名 / 群名 / cid 找通道。`convs` 是 {cid: 名字}。**纯函数。**
+
+    先认 cid，再认名字完全相同，最后才认包含；包含命中多个就都返回，让调用方报歧义。
+    """
+    if query in convs:
+        return [query]
+    exact = [c for c, n in convs.items() if n == query]
+    if exact:
+        return exact
+    return [c for c, n in convs.items() if query and query in (n or "")]
+
+
+def thread_rows(inbox_rows, sent_rows, cid: str, since: str = "", limit: int = 0) -> list:
+    """一条通道里双方的话，按时间排好、按 id 去重。**纯函数。**"""
+    seen, out = set(), []
+    for r in list(inbox_rows) + list(sent_rows):
+        if r.get("cid") != cid or (since and r.get("time", "") < since):
+            continue
+        if r.get("id") in seen:
+            continue
+        seen.add(r.get("id"))
+        out.append(r)
+    out.sort(key=lambda r: r.get("time", ""))
+    return out[-limit:] if limit else out
+
+
+def read_sent() -> list:
+    rows = []
+    if os.path.exists(SENT):
+        with open(SENT, encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    rows.append(json.loads(ln))
+                except ValueError:
+                    continue
+    return rows
+
+
+def cmd_thread(cfg, args):
+    """读一段完整对话（别人发的 + 他自己发的），只读本地，不调钉钉。"""
+    inbox = []
+    if os.path.exists(INBOX):
+        with open(INBOX, encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    inbox.append(json.loads(ln))
+                except ValueError:
+                    continue
+    sent = read_sent()
+    convs = {}
+    for cid, v in load_json(REGISTRY, {}).items():
+        convs[cid] = v.get("name", "")
+    for r in inbox + sent:
+        convs.setdefault(r["cid"], r.get("conv", ""))
+    hits = resolve_conv(args.who, convs)
+    if not hits:
+        print(f"本地没有叫「{args.who}」的通道", file=sys.stderr)
+        return 1
+    if len(hits) > 1:
+        print("不止一个通道对得上，用 cid 或全名：", file=sys.stderr)
+        for c in hits:
+            print(f"  {c}  {convs[c]}", file=sys.stderr)
+        return 2
+    cid = hits[0]
+    rows = thread_rows(inbox, sent, cid, args.since, args.limit)
+    if args.json:
+        for r in rows:
+            print(json.dumps(r, ensure_ascii=False))
+        return 0
+    print(f"—— {convs[cid]}（{cid}）本地 {len(rows)} 条；他自己发的从 2026-11-13 起才有")
+    for r in rows:
+        who = "我" if r.get("self") else r.get("sender", "")
+        print(f"{r['time']} {who}: {r.get('text', '')[:400]}")
+    return 0
 
 
 def cmd_show(cfg, args):
@@ -2379,6 +2477,13 @@ def main():
     p.add_argument("id")
     p.add_argument("--context", type=int, default=30, help="往前回溯几分钟，0=不拉上下文")
     p.set_defaults(fn=cmd_show)
+
+    p = sub.add_parser("thread", help="读一段完整对话（双方的话），只读本地、不调钉钉")
+    p.add_argument("who", help="人名 / 群名 / cid")
+    p.add_argument("--since", default="", help="从这个时间起，YYYY-MM-DD HH:MM:SS")
+    p.add_argument("--limit", type=int, default=30, help="只看最后几条，0=全部")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_thread)
 
     p = sub.add_parser("mark", help="标记处理结果")
     p.add_argument("ids", nargs="+")

@@ -1764,6 +1764,42 @@ def cmd_hook_notify(cfg, args):
     return 0
 
 
+def ask_block(alive: bool, tool_input: dict) -> "dict | None":
+    """遥控窗口开着时拦下 AskUserQuestion，改让会话走 `dtcc.py ask` 发到手机。
+
+    人锁屏走开了，电脑上的选择框没人点，会话就卡死在那儿；Notification hook
+    只能推一句「在等你」，问题和选项手机上看不到。窗口关着（人在电脑前）照常放行。
+    """
+    if not alive:
+        return None
+    qs = (tool_input or {}).get("questions") or []
+    examples = []
+    for q in qs:
+        opts = "|".join(o.get("label", "") for o in q.get("options") or [])
+        examples.append(f'python3 ~/Zymix/agent-fleet/dtcc.py ask "{q.get("question", "")}"'
+                        + (f' --options "{opts}"' if opts else "") + " --timeout 540")
+    reason = ("他现在锁屏离开了电脑，遥控窗口开着：选择框没人点，会卡死。"
+              "别用 AskUserQuestion，改用 Bash 跑 dtcc.py ask，问题会以文字发到他手机钉钉，"
+              "命令阻塞等他回复并返回 JSON（answer / option）。每个问题一条，"
+              "问题要自带背景、能单独看懂，推荐项放第一个；要他说「发」的消息把原文写进问题里。"
+              "超时没回（timed_out）就把问题写进本轮最后一段文字后结束，Stop hook 会推到手机。\n"
+              + "\n".join(examples))
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                   "permissionDecision": "deny",
+                                   "permissionDecisionReason": reason}}
+
+
+def cmd_hook_ask(cfg, args):
+    """PreToolUse(AskUserQuestion) hook。"""
+    payload = load_json_str(sys.stdin.read())
+    alive, _ = remote_active(cfg)
+    out = ask_block(alive, payload.get("tool_input") or {})
+    if out:
+        logline(f"[hook-ask] sid={sid_tag(sid_of(payload))} 拦下选择框，改走 dtcc ask")
+        print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
 def load_json_str(raw: str) -> dict:
     try:
         d = json.loads(raw or "{}")
@@ -1836,6 +1872,9 @@ def main():
 
     p = sub.add_parser("hook-notify", help="给 Notification hook 用")
     p.set_defaults(fn=cmd_hook_notify)
+
+    p = sub.add_parser("hook-ask", help="给 PreToolUse(AskUserQuestion) hook 用")
+    p.set_defaults(fn=cmd_hook_ask)
 
     args = ap.parse_args()
     cfg = cfg_load()

@@ -121,6 +121,10 @@ Bash 工具单次上限 10 分钟，所以 `--timeout` 别超过 540 秒，不�
 2. **Notification hook** —— 要授权、或空等输入超过 60 秒时捅一下手机。
 3. **Claude 主动调 `ask` / `wait`** —— 它知道自己需要一个决定的时候，
    不要用终端里的 AskUserQuestion（手机上看不见），改用 `dtcc ask`。
+4. **PreToolUse hook（`AskUserQuestion`）** —— `dtcc.py hook-ask`。光靠第 3 条的约定拦不住：
+   会话照样弹选择框，人不在电脑前就卡死，Notification hook 也只能推一句「在等你」，
+   问题和选项手机上看不到。所以遥控窗口开着时，这个 hook 直接拒掉选择框，
+   拒绝理由里给出改好的 `dtcc.py ask` 命令，会话照着跑就把问题发到手机。窗口关着时放行。
 
 ## 配置
 
